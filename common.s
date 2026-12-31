@@ -21,6 +21,7 @@
         .equ SYS_geteuid, 107
         .equ SYS_getdents64, 217
         .equ SYS_clock_gettime, 228
+        .equ SYS_openat, 257
         .equ SYS_readlinkat, 267
         .equ EINTR, 4
 

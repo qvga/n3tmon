@@ -74,6 +74,7 @@ matching connections, or `Esc` to clear the filter.
   default route in `/proc/net/route`. Without one, they include all non-loopback
   interfaces. Virtual interfaces can count the same traffic more than once.
 - **Processes** come from `/proc`. CPU percentages are relative to one core.
+  If you first open Processes while paused, resume to take the first sample.
   Command lines and executable paths are read on redraw, even while paused.
   The monitor tracks up to 16,384 sockets, 16,384 processes, 64 interfaces
   and 1,024 CPU cores. Totals can be incomplete above those limits.
@@ -84,8 +85,9 @@ matching connections, or `Esc` to clear the filter.
 Python 3 and `pyte`. Run it in an isolated Linux x86-64 test environment, not
 on a public host: the UI fixtures bind several wildcard ports, including 22
 and 6379. The checks expect a non-root user named `node`, a visible PID 1,
-an `eth0` interface and permission to bind low ports. The graph test uses a separate build with
-fixture paths. Run in a disposable copy of the source tree:
+an `eth0` interface and permission to bind low ports. The graph and PID reuse
+tests use separate builds with fixture paths. Run in a disposable copy of
+the source tree:
 
 ```sh
 python3 -m venv .venv
@@ -93,7 +95,9 @@ python3 -m venv .venv
 as n3tmon.s -o n3tmon.o && ld -o n3tmon n3tmon.o
 sed 's|/proc/net/|./|g' n3tmon.s > fake.s
 as fake.s -o fake.o && ld -o n3tmon-fake fake.o
-for suite in ui robust flows graph procs; do
+sed 's|"/proc"|"./pid"|' n3tmon.s > pid.s
+as pid.s -o pid.o && ld -o n3tmon-pid pid.o
+for suite in ui robust flows graph procs reuse; do
     .venv/bin/python3 check_n3tmon.py "$suite" || exit 1
 done
 ```

@@ -1,5 +1,8 @@
 /n3tmon
 /n3tmon-fake
+/n3tmon-pid
+/pid.s
+/fake.s
 /*.o
 /.openidea/
 /.venv/

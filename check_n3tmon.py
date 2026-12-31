@@ -1,5 +1,5 @@
 """Run ./n3tmon in a pseudo-terminal in an isolated Linux test environment.
-Needs pyte. Usage: check_n3tmon.py ui|robust|graph|flows|procs|load [directory for HTML frames]
+Needs pyte. Usage: check_n3tmon.py ui|robust|graph|flows|procs|reuse|load [directory for HTML frames]
 All parts except "load" may run at the same time; run "load" alone."""
 import fcntl, html, os, pty, re, select, signal, socket as S, struct, sys, termios, threading, time
 import pyte
@@ -12,10 +12,11 @@ def check(ok, *text):
     global failures; failures += not ok; print("PASS" if ok else "FAIL", *text)
 
 class Tui:
-    def __init__(self, cols, rows, args=(), env=None, exe="./n3tmon"):
+    def __init__(self, cols, rows, args=(), env=None, exe="./n3tmon", cwd=None):
         self.screen = pyte.Screen(cols, rows); self.stream = pyte.ByteStream(self.screen); self.raw = b""
         self.pid, self.fd = pty.fork()
         if not self.pid:
+            if cwd: os.chdir(cwd)
             time.sleep(0.1)
             os.execve(exe, [exe, *args], {"TERM": "xterm-256color", "COLORTERM": "truecolor"} if env is None else env)
         self.resize(cols, rows, False)
@@ -231,9 +232,46 @@ def flows():
     check(len(before) == 2 and inbound() == before, "inbound stays inbound when the listener closes:", len(before), len(inbound()))
     t.key("q"); t.status()
 
+def reuse():
+    """Replace a PID directory between the opens of stat and status."""
+    import errno, tempfile
+    with tempfile.TemporaryDirectory() as root:
+        pid = f"{root}/pid/1234"
+        os.makedirs(pid)
+        os.mkfifo(pid + "/stat")
+        t = Tui(130, 30, args=("-d", "60"), exe=os.path.abspath("./n3tmon-pid"), cwd=root)
+        try:
+            t.run(.7).key("4", .05)
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    writer = os.open(pid + "/stat", os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO or time.monotonic() >= deadline: raise
+                    t.run(.02)
+            with os.fdopen(writer, "w") as stat:
+                # The original task has exited. Only its replacement has a UID.
+                os.rename(pid, root + "/exited")
+                os.mkdir(pid)
+                with open(pid + "/status", "w") as status:
+                    status.write("Uid:\t54321\t54321\t54321\t54321\n")
+                stat.write("1234 (original) S " + "0 " * 49 + "\n")
+            t.run(.4)
+            check(bool(re.search(r"^.. *1234 +- +S .*original", t.text, re.M)),
+                  "a vanished process does not inherit the replacement's UID")
+        finally:
+            t.key("q"); t.status()
+
 def procs():
     """The process view, compared with /proc."""
     import subprocess
+    t = Tui(130, 30, args=("-d", "60")).run(.8).key("p4")
+    check("PAUSED" in t.text and "not sampled" in t.text and "0 tasks" not in t.text,
+          "the first paused visit distinguishes an unsampled process list from zero tasks")
+    t.key("p", .5)
+    check("LIVE" in t.text and re.search(r"\b[1-9]\d* tasks", t.text), "resume samples processes immediately")
+    t.key("q"); t.status()
     burn = "import time\nwhile 1:\n c=time.process_time()\n while time.process_time()-c<.012: pass\n time.sleep(.03)"
     odd = "import ctypes,time;ctypes.CDLL(None).prctl(15,b'a) R (b',0,0,0);x=bytearray(150_000_000)\nfor i in range(0,len(x),4096): x[i]=1\ntime.sleep(90)"
     b, o = (subprocess.Popen([sys.executable, "-c", c, "marker-arg"]) for c in (burn, odd)); time.sleep(1)
@@ -289,6 +327,6 @@ def procs():
     t.key("1", 0.2); check("DOWNLOAD" in t.text, "traffic graphs return"); t.key("\x1b[D"); check("COMMAND" in t.text, "left arrow wraps to the last tab")
     t.key("q"); check(t.status() == 0, "quits"); b.kill(); o.kill()
 
-{"flows": flows, "procs": procs, "graph": graph, "ui": ui, "robust": robust, "load": load}[part]()
+{"flows": flows, "procs": procs, "reuse": reuse, "graph": graph, "ui": ui, "robust": robust, "load": load}[part]()
 print("FAILURES:", failures)
 os._exit(failures != 0)

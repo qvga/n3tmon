@@ -272,8 +272,9 @@ k_free:         .asciz "MemFree:"
 k_available:    .asciz "MemAvailable:"
 k_swap_total:   .asciz "SwapTotal:"
 k_swap_free:    .asciz "SwapFree:"
-s_stat:         .asciz "/stat"
-s_status:       .asciz "/status"
+s_empty:        .asciz ""
+s_stat:         .asciz "stat"
+s_status:       .asciz "status"
 s_fd:           .asciz "/fd"
 s_comm:         .asciz "/comm"
 s_exe:          .asciz "/exe"
@@ -919,6 +920,13 @@ handle_keys:
         jmp     .Lset_view
 .Lkey_pause:
         xor     dword ptr [rip + paused], 1
+        jnz     .Lkey
+        cmp     dword ptr [rip + view], V_PROCESSES
+        jne     .Lkey
+        cmp     dword ptr [rip + proc_tick], 0
+        jne     .Lkey
+        call    sample_procs            # first visit was while paused
+        call    build_list
         jmp     .Lkey
 .Lkey_local:
         cmp     dword ptr [rip + view], V_PORTS
@@ -1047,13 +1055,17 @@ now_ms:
 # read_file: read path rdi into the FILEBUF_SIZE buffer at rsi, terminated
 # by a 0 byte. A file that cannot be read gives an empty buffer.
 read_file:
+        push    rsi
+        xor     esi, esi
+        sys     SYS_open
+        pop     rsi
+# read_fd: as above, but consume and close the descriptor in rax.
+read_fd:
         push    rbx
         push    r12
         push    r13
         mov     r12, rsi
         xor     r13d, r13d
-        xor     esi, esi
-        sys     SYS_open
         test    rax, rax
         js      .Lrf_end
         mov     ebx, eax
@@ -1082,11 +1094,14 @@ read_file:
 # proc_path: pathbuf = "/proc/" + eax + the string at rsi. Returns rdi=pathbuf.
 proc_path:
         push    rsi
-        call    fmt_dec                 # rsi = digits
+        call    fmt_dec
+        push    rsi                     # digits
         lea     rdi, [rip + pathbuf]
-        mov     dword ptr [rdi], 0x6f72702f     # "/pro"
-        mov     word ptr [rdi + 4], 0x2f63      # "c/"
-        add     rdi, 6
+        lea     rsi, [rip + p_proc]
+        call    copy_str
+        mov     al, '/'
+        stosb
+        pop     rsi
         call    copy_str
         pop     rsi
         call    copy_str
@@ -2066,22 +2081,30 @@ read_proc:
         cmp     qword ptr [rip + nproc], MAX_PROCS
         jae     .Lrp_return
         mov     ebp, eax
-        lea     rsi, [rip + s_stat]
+        # Pin the task directory: a reused PID must not supply a new UID.
+        lea     rsi, [rip + s_empty]
         call    proc_path
-        xor     esi, esi
+        mov     esi, O_DIRECTORY
         sys     SYS_open
         test    rax, rax
         js      .Lrp_return
         mov     r12d, eax
         mov     edi, eax
+        lea     rsi, [rip + s_stat]
+        xor     edx, edx
+        sys     SYS_openat
+        test    rax, rax
+        js      .Lrp_close
+        mov     ebx, eax
+        mov     edi, eax
         lea     rsi, [rip + linkbuf]
         mov     edx, 1023
         sys     SYS_read
         mov     r13, rax
-        mov     edi, r12d
+        mov     edi, ebx
         sys     SYS_close
         test    r13, r13
-        jle     .Lrp_return
+        jle     .Lrp_close
 
         mov     rbx, [rip + proc_end]
         mov     rdi, rbx
@@ -2089,6 +2112,11 @@ read_proc:
         mov     ecx, P_SIZE / 8
         rep stosq
         mov     [rbx + P_PID], ebp
+        mov     edi, r12d
+        call    read_proc_uid
+        mov     [rbx + P_UID], eax
+        mov     edi, r12d
+        sys     SYS_close
 
         # "pid (name) state ...": the name may itself contain brackets, so
         # it ends at the last one.
@@ -2193,11 +2221,12 @@ read_proc:
 8:      shl     r9, 4
         or      r9, rax
         mov     [rbx + P_HIST], r9
-9:      mov     eax, ebp
-        call    read_proc_uid
-        mov     [rbx + P_UID], eax
-        inc     qword ptr [rip + nproc]
+9:      inc     qword ptr [rip + nproc]
         add     qword ptr [rip + proc_end], P_SIZE
+        jmp     .Lrp_return
+.Lrp_close:
+        mov     edi, r12d
+        sys     SYS_close
 .Lrp_return:
         pop     r13
         pop     r12
@@ -2205,13 +2234,14 @@ read_proc:
         pop     rbx
         ret
 
-# read_proc_uid: effective uid of pid eax, or UID_UNKNOWN. The ownership of
+# read_proc_uid: effective uid from task directory edi, or UID_UNKNOWN. The ownership of
 # /proc/PID/stat can differ from the uid of a non-dumpable process.
 read_proc_uid:
         lea     rsi, [rip + s_status]
-        call    proc_path
+        xor     edx, edx
+        sys     SYS_openat
         lea     rsi, [rip + filebuf]
-        call    read_file
+        call    read_fd
         lea     rsi, [rip + filebuf]
 2:      cmp     byte ptr [rsi], 0
         je      .Lrpu_unknown
@@ -3902,6 +3932,13 @@ draw_list:
         test    ebp, ebp
         jnz     .Ldl_end
         style   C_DIM
+        cmp     dword ptr [rip + view], V_PROCESSES
+        jne     9f
+        cmp     dword ptr [rip + proc_tick], 0
+        jne     9f
+        say     "  Processes not sampled. Resume to load the list."
+        jmp     .Ldl_end
+9:
         say     "  Nothing to show"
 .Ldl_end:
         call    close_row
@@ -4567,10 +4604,13 @@ draw_system:
         mov     ecx, 24
         call    puts_safe
         say     "  "
+        cmp     dword ptr [rip + proc_tick], 0
+        je      .Ltask_count_done
         mov     rax, [rip + nproc]
         call    put_dec
         style   C_TEXT
         say     " tasks  "
+.Ltask_count_done:
         style   C_DIM
         say     "up "
         style   C_TEXT
