@@ -59,11 +59,16 @@
         .equ R_FLAGS, 108
         .equ R_COMM, 112
         .equ R_HIST, 128                # last 16 activity levels, 4 bits each
+        .equ R_IFINDEX, 136
+        .equ R_NATIVE_FAMILY, 140       # before normalising IPv4-mapped addresses
+        .equ R_NEXT_LISTENER, 144
+        .equ R_CONNECTIONS, 152
         .equ R_SIZE, 256
         .equ MAX_SOCKS, 16384
 
         .equ F_LISTEN, 1
         .equ F_INBOUND, 2
+        .equ F_TCP_INFO, 4
 
         # What an address belongs to.
         .equ SC_LOOP, 0
@@ -98,6 +103,7 @@
         .equ P_KTHREAD, 61
         .equ P_COMM, 64
         .equ P_SIZE, 80
+        .equ UID_UNKNOWN, -1
         .equ MAX_PROCS, MAX_SOCKS       # both must fit in items
         .equ MAX_CPUS, 1024
         .equ MIN_PROC_MS, 200
@@ -267,6 +273,7 @@ k_available:    .asciz "MemAvailable:"
 k_swap_total:   .asciz "SwapTotal:"
 k_swap_free:    .asciz "SwapFree:"
 s_stat:         .asciz "/stat"
+s_status:       .asciz "/status"
 s_fd:           .asciz "/fd"
 s_comm:         .asciz "/comm"
 s_exe:          .asciz "/exe"
@@ -453,8 +460,7 @@ ifs_prev:       .skip MAX_IFS * I_SIZE
 items:          .skip MAX_SOCKS * 24    # sort key, cookie, record address
 cookie_hash:    .skip COOKIE_SLOTS * 4  # index into recs_prev, plus one
 inode_hash:     .skip INODE_SLOTS * 8   # inode, pid
-listen_map:     .skip 131072            # by port; UDP in the second half
-conn_count:     .skip 131072 * 4        # the same layout
+listen_map:     .skip 131072 * 8        # listener chains by protocol and port
 hist_rx:        .skip HIST * 8
 hist_tx:        .skip HIST * 8
 hist_cpu:       .skip HIST * 8          # tenths of a percent
@@ -475,7 +481,6 @@ swap_total:     .skip 8
 swap_used:      .skip 8
 uptime:         .skip 8                 # seconds
 load_text:      .skip 32
-statbuf:        .skip 144
 proc_tick:      .skip 4
 proc_sort:      .skip 4                 # 0 CPU, 1 memory, 2 pid, 3 name
 ncpu:           .skip 4
@@ -677,7 +682,8 @@ _start:
         add     rdx, [rip + interval_ms]
 .Lhave_deadline:
         sub     rdx, rax
-        jle     .Ltick
+        jg      .Lpoll
+        xor     edx, edx                # still service keys when overdue
 .Lpoll:
         lea     rdi, [rip + pollfd]
         mov     dword ptr [rdi], 0
@@ -821,6 +827,7 @@ handle_keys:
 .Ltype_erase:
         sub     ecx, 1
         jnc     .Ltype_store
+        jmp     .Lkey
 .Ltype_end:
         mov     dword ptr [rip + typing], 0
         jmp     .Lkey
@@ -837,7 +844,7 @@ handle_keys:
         cmp     eax, '['
         je      .Lcsi
         cmp     eax, 'O'
-        jne     .Lkey
+        jne     .Lescape_alone
 .Lcsi:
         inc     rbx
         movzx   eax, byte ptr [rbx]
@@ -914,6 +921,8 @@ handle_keys:
         xor     dword ptr [rip + paused], 1
         jmp     .Lkey
 .Lkey_local:
+        cmp     dword ptr [rip + view], V_PORTS
+        ja      .Lkey
         xor     dword ptr [rip + hide_local], 1
         jmp     .Lkey_home
 .Lkey_sort:
@@ -924,7 +933,8 @@ handle_keys:
         and     eax, 3
         mov     [rip + proc_sort], eax
         jmp     .Lkey_home
-2:
+2:      cmp     dword ptr [rip + view], V_CONNECTIONS
+        jne     .Lkey
         mov     eax, [rip + sort_mode]
         inc     eax
         cmp     eax, 3
@@ -1147,10 +1157,7 @@ sample:
         mov     ecx, COOKIE_SLOTS / 2
         rep stosq
         lea     rdi, [rip + listen_map]
-        mov     ecx, 131072 / 8
-        rep stosq
-        lea     rdi, [rip + conn_count]
-        mov     ecx, 131072 / 2
+        mov     ecx, 131072
         rep stosq
         lea     rdi, [rip + port_counts]
         stosq
@@ -1221,7 +1228,9 @@ sample:
         or      byte ptr [rbx + R_FLAGS], F_LISTEN
         call    port_index
         lea     rdx, [rip + listen_map]
-        mov     byte ptr [rdx + rax], 1
+        mov     rcx, [rdx + rax*8]
+        mov     [rbx + R_NEXT_LISTENER], rcx
+        mov     [rdx + rax*8], rbx
 .Lsm_listen_next:
         add     rbx, R_SIZE
         dec     rbp
@@ -1237,13 +1246,35 @@ sample:
         call    port_index
         test    byte ptr [rbx + R_FLAGS], F_LISTEN
         jnz     .Lsm_listener
-        lea     rdx, [rip + conn_count]
-        inc     dword ptr [rdx + rax*4]
         lea     rdx, [rip + listen_map]
-        cmp     byte ptr [rdx + rax], 0
-        je      .Lsm_outbound
+        mov     rdx, [rdx + rax*8]
+.Lsm_candidate:
+        test    rdx, rdx
+        jz      .Lsm_peer
+        mov     al, [rdx + R_NATIVE_FAMILY]
+        cmp     al, [rbx + R_NATIVE_FAMILY]
+        jne     .Lsm_next_listener
+        mov     eax, [rdx + R_IFINDEX]
+        test    eax, eax
+        jz      2f
+        cmp     eax, [rbx + R_IFINDEX]
+        jne     .Lsm_next_listener
+2:      mov     rax, [rdx + R_SADDR]
+        mov     rcx, [rdx + R_SADDR + 8]
+        mov     r8, rax
+        or      r8, rcx
+        jz      .Lsm_match_listener     # wildcard
+        cmp     rax, [rbx + R_SADDR]
+        jne     .Lsm_next_listener
+        cmp     rcx, [rbx + R_SADDR + 8]
+        jne     .Lsm_next_listener
+.Lsm_match_listener:
+        inc     dword ptr [rdx + R_CONNECTIONS]
         or      byte ptr [rbx + R_FLAGS], F_INBOUND
-.Lsm_outbound:
+.Lsm_next_listener:
+        mov     rdx, [rdx + R_NEXT_LISTENER]
+        jmp     .Lsm_candidate
+.Lsm_peer:
         lea     rsi, [rbx + R_DADDR]
         call    addr_scope
         # A connection to one of this computer's own addresses is local.
@@ -1270,36 +1301,35 @@ sample:
         mov     [rbx + R_SEEN], eax
         test    rax, rax
         jz      .Lsm_owner              # first snapshot: nothing to compare
-        xor     r8d, r8d                # previous byte counters
-        xor     r9d, r9d
         mov     rax, [rbx]
         call    cookie_slot
         mov     eax, [rdx]
         test    eax, eax
-        jz      .Lsm_rates              # new: all its bytes are recent
+        jz      .Lsm_owner              # no baseline: lifetime bytes are not a rate
         dec     eax
         shl     rax, 8                  # R_SIZE
         add     rax, [rip + recs_prev]
         mov     r12, rax
-        mov     r8, [rax + R_RX]
-        mov     r9, [rax + R_TX]
         mov     ecx, [rax + R_SEEN]
         mov     [rbx + R_SEEN], ecx
         # Keep the direction: the listening port can close before the
         # connections that came in through it.
         mov     cl, [rax + R_FLAGS]
         test    cl, F_LISTEN
-        jnz     .Lsm_rates
+        jnz     .Lsm_owner
         and     cl, F_INBOUND
         and     byte ptr [rbx + R_FLAGS], ~F_INBOUND
         or      [rbx + R_FLAGS], cl
-.Lsm_rates:
+        test    byte ptr [r12 + R_FLAGS], F_TCP_INFO
+        jz      .Lsm_owner
+        test    byte ptr [rbx + R_FLAGS], F_TCP_INFO
+        jz      .Lsm_owner
         mov     rax, [rbx + R_RX]
-        mov     rcx, r8
+        mov     rcx, [r12 + R_RX]
         call    rate
         mov     [rbx + R_RXRATE], rax
         mov     rax, [rbx + R_TX]
-        mov     rcx, r9
+        mov     rcx, [r12 + R_TX]
         call    rate
         mov     [rbx + R_TXRATE], rax
         add     rax, [rbx + R_RXRATE]
@@ -1580,8 +1610,11 @@ add_socket:
 
         mov     rax, [rsi + 44]
         mov     [r8 + R_COOKIE], rax
+        mov     eax, [rsi + 40]
+        mov     [r8 + R_IFINDEX], eax
         mov     al, [rsi]
         mov     [r8 + R_FAMILY], al
+        mov     [r8 + R_NATIVE_FAMILY], al
         mov     al, [rsi + 1]
         mov     [r8 + R_STATE], al
         mov     al, [rip + nl_proto]
@@ -1647,6 +1680,7 @@ add_socket:
         jne     .Lad_attr_next
         cmp     ecx, 4 + 136
         jb      .Lad_attr_next
+        or      byte ptr [r8 + R_FLAGS], F_TCP_INFO
         mov     eax, [rsi + 4 + 68]     # tcpi_rtt
         mov     [r8 + R_RTT], eax
         mov     rax, [rsi + 4 + 120]    # tcpi_bytes_acked, counts the handshake
@@ -1789,6 +1823,19 @@ sample_ifaces:
 .Lsi_route_dest:
         mov     rax, 0x3030303030303030 # destination 00000000
         cmp     [rsi], rax
+        jne     .Lsi_route_next
+        # A split VPN route such as 0.0.0.0/1 is not a default route.
+        mov     ecx, 6                 # destination through metric
+2:      cmp     byte ptr [rsi], 10
+        jbe     3f
+        inc     rsi
+        jmp     2b
+3:      cmp     byte ptr [rsi], 9
+        jne     .Lsi_route_next
+        inc     rsi
+        dec     ecx
+        jnz     2b
+        cmp     [rsi], rax             # mask 00000000
         jne     .Lsi_route_next
         push    rsi
         lea     rdi, [rip + ifs_cur]
@@ -1983,10 +2030,11 @@ scan_pid:                               # eax = pid
         pop     r13
 3:      ret
 
-# sample_procs: take a new snapshot of all processes. It runs only while the
-# process view is open. A repeat within MIN_PROC_MS would give rates that
-# mean nothing, so the last snapshot is kept.
+# sample_procs: take a new process snapshot only while the view is open and
+# live. Keep the last snapshot when fewer than MIN_PROC_MS have passed.
 sample_procs:
+        cmp     dword ptr [rip + paused], 0
+        jne     2f
         call    now_ms
         mov     rdx, rax
         sub     rdx, [rip + proc_ms]
@@ -2026,9 +2074,6 @@ read_proc:
         js      .Lrp_return
         mov     r12d, eax
         mov     edi, eax
-        lea     rsi, [rip + statbuf]
-        sys     SYS_fstat
-        mov     edi, r12d
         lea     rsi, [rip + linkbuf]
         mov     edx, 1023
         sys     SYS_read
@@ -2044,8 +2089,6 @@ read_proc:
         mov     ecx, P_SIZE / 8
         rep stosq
         mov     [rbx + P_PID], ebp
-        mov     eax, [rip + statbuf + 28]       # st_uid
-        mov     [rbx + P_UID], eax
 
         # "pid (name) state ...": the name may itself contain brackets, so
         # it ends at the last one.
@@ -2150,13 +2193,55 @@ read_proc:
 8:      shl     r9, 4
         or      r9, rax
         mov     [rbx + P_HIST], r9
-9:      inc     qword ptr [rip + nproc]
+9:      mov     eax, ebp
+        call    read_proc_uid
+        mov     [rbx + P_UID], eax
+        inc     qword ptr [rip + nproc]
         add     qword ptr [rip + proc_end], P_SIZE
 .Lrp_return:
         pop     r13
         pop     r12
         pop     rbp
         pop     rbx
+        ret
+
+# read_proc_uid: effective uid of pid eax, or UID_UNKNOWN. The ownership of
+# /proc/PID/stat can differ from the uid of a non-dumpable process.
+read_proc_uid:
+        lea     rsi, [rip + s_status]
+        call    proc_path
+        lea     rsi, [rip + filebuf]
+        call    read_file
+        lea     rsi, [rip + filebuf]
+2:      cmp     byte ptr [rsi], 0
+        je      .Lrpu_unknown
+        cmp     dword ptr [rsi], 0x3a646955     # "Uid:"
+        je      3f
+        call    next_line
+        jmp     2b
+3:      add     rsi, 4
+        mov     ecx, 2                  # tab-separated real and effective uids
+4:      cmp     byte ptr [rsi], 9
+        jne     .Lrpu_unknown
+        inc     rsi
+        cmp     byte ptr [rsi], '0'
+        jb      .Lrpu_unknown
+        cmp     byte ptr [rsi], '9'
+        ja      .Lrpu_unknown
+        lea     rdi, [rsi + 10]         # at most ten decimal digits for a uid
+        call    parse_dec
+        cmp     rsi, rdi
+        ja      .Lrpu_unknown
+        mov     edx, UID_UNKNOWN
+        cmp     rax, rdx
+        jae     .Lrpu_unknown
+        dec     ecx
+        jnz     4b
+        cmp     byte ptr [rsi], 9       # saved and filesystem uids follow
+        jne     .Lrpu_unknown
+        ret
+.Lrpu_unknown:
+        mov     eax, UID_UNKNOWN
         ret
 
 skip_fields:                            # skip ecx space-separated fields at rsi
@@ -2522,14 +2607,26 @@ build_list:
 
 .Lbl_ifaces:
         lea     rbx, [rip + ifs_cur]
-2:      cmp     r9, [rip + nif]
+        xor     ebp, ebp
+2:      cmp     rbp, [rip + nif]
         jae     .Lbl_sort
+        inc     rbp
+        cmp     dword ptr [rip + filter_len], 0
+        je      3f
+        push    rdi
+        push    r9
+        call    match_filter
+        pop     r9
+        pop     rdi
+        test    eax, eax
+        jz      4f
+3:
         inc     r9
-        mov     [rdi], r9
-        mov     [rdi + 8], r9
+        mov     [rdi], rbp
+        mov     [rdi + 8], rbp
         mov     [rdi + 16], rbx
         add     rdi, 24
-        add     rbx, I_SIZE
+4:      add     rbx, I_SIZE
         jmp     2b
 
 .Lbl_sort:
@@ -2578,6 +2675,13 @@ match_filter:
         lea     r15, [rip + matchbuf]
         xor     r14d, r14d
         mov     r13d, 4000
+        cmp     dword ptr [rip + view], V_INTERFACES
+        jne     1f
+        mov     rsi, rbx
+        mov     ecx, 16
+        call    puts_safe
+        jmp     8f
+1:
         cmp     dword ptr [rip + view], V_PROCESSES
         jne     2f
         mov     eax, [rbx + P_PID]
@@ -2631,10 +2735,24 @@ match_filter:
         pop     r13
         ret
 
-# sort_items: Shell sort by key, then by cookie so equal keys keep their order.
+# Shell sort by key, remaining name bytes for name sorts, then identity.
 sort_items:
         push    rbx
         push    r12
+        push    rbp
+        xor     ebp, ebp
+        cmp     dword ptr [rip + view], V_PROCESSES
+        jne     2f
+        cmp     dword ptr [rip + proc_sort], 3
+        jne     3f
+        mov     ebp, P_COMM + 8
+        jmp     3f
+2:      cmp     dword ptr [rip + view], V_CONNECTIONS
+        jne     3f
+        cmp     dword ptr [rip + sort_mode], 1
+        jne     3f
+        mov     ebp, R_COMM + 8
+3:
         lea     rbx, [rip + items]
         mov     r12, [rip + nitems]
         mov     r8, r12                 # gap
@@ -2660,6 +2778,19 @@ sort_items:
         cmp     [rdi], rax
         jb      .Lso_place
         ja      .Lso_move
+        test    ebp, ebp
+        jz      .Lso_identity
+        mov     r11, [rdi + 16]
+        mov     r11, [r11 + rbp]
+        bswap   r11
+        push    rax
+        mov     rax, [rsi + rbp]
+        bswap   rax
+        cmp     r11, rax
+        pop     rax
+        jb      .Lso_place
+        ja      .Lso_move
+.Lso_identity:
         cmp     [rdi + 8], rdx
         jbe     .Lso_place
 .Lso_move:
@@ -2676,6 +2807,7 @@ sort_items:
         inc     r9
         jmp     .Lso_insert
 .Lso_done:
+        pop     rbp
         pop     r12
         pop     rbx
         ret
@@ -2915,9 +3047,13 @@ put_pid_cell:
 2:      sayr    "-"
         ret
 
-# put_user: name of user id eax from /etc/passwd, or the number.
+# put_user: name of user id eax from /etc/passwd, the number, or "-" if unknown.
 put_user:
-        push    rbx
+        cmp     eax, UID_UNKNOWN
+        jne     2f
+        mov     al, '-'
+        jmp     putc
+2:      push    rbx
         push    r12
         mov     r12d, eax
         lea     rsi, [rip + passwd]
@@ -3465,7 +3601,7 @@ draw_summary:
         say     "● "
         mov     eax, [rbx + SC_ANY*4]
         call    put_count
-        say     "all networks  "
+        say     "wildcard      "
         style   C_YELLOW
         say     "● "
         mov     eax, [rbx + SC_PRIVATE*4]
@@ -3545,9 +3681,8 @@ share_bar:                              # only the bar
         push    rcx
         push    rdx
         push    rsi                     # [rsp] first count
-        lea     eax, [rsi + rdx]
-        add     eax, ecx
-        mov     r12d, eax               # total
+        lea     r12, [rsi + rdx]
+        add     r12, rcx                # KiB totals can exceed 32 bits
         say     "  "
         mov     eax, [rip + cols]
         sub     eax, 70                 # what the texts leave free
@@ -3555,12 +3690,12 @@ share_bar:                              # only the bar
         cmp     eax, ecx
         cmova   eax, ecx
         lea     ebp, [r14 + rax]        # column after the bar
-        test    r12d, r12d
+        test    r12, r12
         jnz     2f
         mov     r12d, 1
 2:      xor     ebx, ebx
-3:      mov     ecx, [rsp + rbx*8]
-        test    ecx, ecx
+3:      mov     rcx, [rsp + rbx*8]
+        test    rcx, rcx
         jz      5f
         movzx   eax, byte ptr [rsp + rbx + 24]
         call    set_style
@@ -3569,8 +3704,8 @@ share_bar:                              # only the bar
         mov     ecx, 60
         cmp     eax, ecx
         cmova   eax, ecx
-        mul     dword ptr [rsp + rbx*8]
-        div     r12d
+        mul     qword ptr [rsp + rbx*8]
+        div     r12
         cmp     eax, 1
         adc     eax, 0
         mov     ecx, eax
@@ -3953,7 +4088,7 @@ port_flex:
 port_header:
         field   2
         field   15
-        say     "REACHABLE ON"
+        say     "BIND SCOPE"
         field   5
         say     "TYPE"
         field   6
@@ -3990,6 +4125,11 @@ port_row:
         say     "● Local only"
         jmp     4f
 3:      style   C_RED
+        cmp     dword ptr [rbx + R_IFINDEX], 0
+        je      3f
+        say     "● One device"
+        jmp     4f
+3:
         say     "● All networks"
 4:      call    proto_cell
         field   6
@@ -4013,9 +4153,7 @@ port_row:
         call    put_user
         field   7
         style   C_TEXT
-        call    port_index
-        lea     rdx, [rip + conn_count]
-        mov     eax, [rdx + rax*4]
+        mov     eax, [rbx + R_CONNECTIONS]
         call    fmt_dec
         call    putr
 5:      call    port_flex
@@ -4179,10 +4317,8 @@ draw_details:
         jne     .Ldt_process
         cmp     dword ptr [rbx + R_INODE], 0
         je      5f
-        cmp     dword ptr [rip + euid], 0
-        je      5f
         style   C_YELLOW
-        say     "unknown, run with sudo to see it"
+        say     "owner not visible"
         jmp     6f
 5:      say     "none, the kernel holds this socket"
 6:      label   "   user "
@@ -4241,6 +4377,10 @@ draw_details:
         je      4f
         say     "not counted by the kernel for UDP"
         jmp     .Ldt_end
+4:      test    byte ptr [rbx + R_FLAGS], F_TCP_INFO
+        jnz     4f
+        say     "TCP statistics unavailable"
+        jmp     .Ldt_end
 4:      mov     rax, [rbx + R_RX]
         call    put_bytes
         label   " in  "
@@ -4260,6 +4400,14 @@ draw_details:
 
 .Ldt_listener:
         label   " Access   "
+        cmp     dword ptr [rbx + R_IFINDEX], 0
+        je      4f
+        say     "Bound to interface index "
+        mov     eax, [rbx + R_IFINDEX]
+        call    put_dec
+        say     ". Reachability is not tested."
+        jmp     8f
+4:
         movzx   eax, byte ptr [rbx + R_SCOPE]
         cmp     eax, SC_LOOP
         je      5f
@@ -4463,9 +4611,9 @@ draw_system:
         mov     r13d, 18
         call    putr
         mov     r13d, [rip + cols]
-        mov     esi, [rip + mem_used]
-        mov     edx, [rip + mem_cache]
-        mov     ecx, [rip + mem_free]
+        mov     rsi, [rip + mem_used]
+        mov     rdx, [rip + mem_cache]
+        mov     rcx, [rip + mem_free]
         mov     eax, C_PINK | (C_PURPLE << 8) | (C_GREEN << 16)
         call    share_bar
         style   C_PINK
@@ -4724,8 +4872,16 @@ draw_keys:
         key     "Tab", "view"
         key     "↑↓", "select"
         key     "/", "filter"
+        cmp     dword ptr [rip + view], V_CONNECTIONS
+        je      3f
+        cmp     dword ptr [rip + view], V_PROCESSES
+        jne     4f
+3:
         key     "s", "sort"
+4:      cmp     dword ptr [rip + view], V_PORTS
+        ja      5f
         key     "l", "local"
+5:
         key     "p", "pause"
         style   C_GREEN + BOLD
         say     " + "

@@ -1,0 +1,6 @@
+/n3tmon
+/n3tmon-fake
+/*.o
+/.openidea/
+/.venv/
+__pycache__/
